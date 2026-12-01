@@ -356,3 +356,41 @@ test("包装器 agy-acp-proxy：零 stdout 污染、注入代理环境变量并�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("固定端口绑定与冲突回退：端口空闲时精确绑定，被占用时自动降级随机端口", async () => {
+  const dir = makeTempDir();
+  const cfgPath = path.join(dir, "config.json");
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    log_level: "info",
+    proxy: { host: "127.0.0.1", port: 7897, type: "socks5" },
+    macos: { relay_port: 19876 },
+  }));
+
+  assert.equal(Relay.resolveFixedRelayPort(0, cfgPath), 19876);
+  assert.equal(Relay.resolveFixedRelayPort(23456, cfgPath), 23456);
+
+  // 先用一个无关 TCP 服务占住一个端口，再启动中继验证自动回退
+  const blocker = await startEchoServer();
+  const relay = Relay.createRelayServer({
+    configPath: cfgPath,
+    listenPort: blocker.port,
+    fallbackOnBusy: true,
+    stateFile: path.join(dir, "relay.json"),
+  });
+  try {
+    const started = await relay.start();
+    assert.ok(started.port > 0 && started.port !== blocker.port, `预期避开冲突端口 ${blocker.port}，实际=${started.port}`);
+    // 即使删除 relay.json，ensureRelayRunning 也能通过固定端口直连探测复用当前健康实例
+    fs.unlinkSync(path.join(dir, "relay.json"));
+    const reusedUrl = await Relay.ensureRelayRunning({
+      configPath: cfgPath,
+      stateFile: path.join(dir, "relay.json"),
+      listenPort: started.port,
+    });
+    assert.equal(reusedUrl, `http://127.0.0.1:${started.port}`);
+  } finally {
+    await relay.stop();
+    await blocker.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -39,11 +39,11 @@ Windows 版 Antigravity-Proxy 基于 `version.dll` / `dbghelp.dll` 侧载与 `Cr
 
 | 组件 | 路径 | 职责 |
 | :--- | :--- | :--- |
-| **本地微中继** | `macos/relay/agp-relay.js` | 零第三方依赖 Node.js 守护进程：复用 `resources/shared/config-core.js`、支持上游 SOCKS5/HTTP 账密认证、支持 `proxy_rules.routing`（含局域网直连/通配符域名/CIDR/阻断）与热重载、按 Windows 同格式写入 `~/.antigravity-proxy/logs/proxy-YYYYMMDD.log` |
+| **本地微中继** | `macos/relay/agp-relay.js` | 零第三方依赖 Node.js 常驻守护进程：复用 `resources/shared/config-core.js`、默认固定本地端口 `17890`（占满自动回退）、支持上游 SOCKS5/HTTP 账密认证、支持 `proxy_rules.routing` 与热重载、对休眠唤醒瞬时 `EADDRNOTAVAIL` 自动重试，按 Windows 同格式写入 `~/.antigravity-proxy/logs/proxy-YYYYMMDD.log` |
 | **ACP 包装器** | `macos/bin/agy-acp-proxy` | 确保中继在线后注入全套代理环境变量并 `exec` 目标程序；**零 `stdout` 污染**（保护 ACP JSON-RPC 管道），透传退出码 |
 | **CLI 包装器** | `macos/bin/agy-proxy` | 封装 `agy-acp-proxy` 自动定位本机 `agy` 执行 |
 | **桌面/IDE 启动器** | `macos/scripts/antigravity-launcher.sh` | 不修改官方 `.app`，附加 `--proxy-server`、`--proxy-bypass-list` 与代理环境变量及 `AGP_MACOS_RELAY_URL` 标记 |
-| **一键安装脚本** | `macos/scripts/install-macos.sh` | 自动读取 `scutil --proxy` 生成 `~/.antigravity-proxy/config.json`，创建独立 `~/Applications/Antigravity (Proxy).app` 并链接 `~/.local/bin/agy-acp-proxy` |
+| **一键安装 / 卸载脚本** | `macos/scripts/install-macos.sh` / `uninstall-macos.sh` | 自动读取 `scutil --proxy` 生成 `~/.antigravity-proxy/config.json`，注册 **`launchd` LaunchAgent（`io.github.antigravity-proxy.relay`）实现开机自启与休眠唤醒/崩溃自愈**，创建独立 `~/Applications/Antigravity (Proxy).app` 并链接 `~/.local/bin/agy-acp-proxy` |
 | **跨平台 IDE 扩展** | `resources/ide-extension/` | 支持 `darwin`：读取 `~/.antigravity-proxy/config.json`、`scutil --proxy` 自动扫代理、实时日志尾随、出口 IP/Gemini 三层检测、ACP 向导与 macOS 重启编排 |
 
 ---
@@ -66,8 +66,20 @@ Windows 版 Antigravity-Proxy 基于 `version.dll` / `dbghelp.dll` 侧载与 `Cr
 3. **外部编辑器 ACP（JetBrains / Zed / VS Code）**：
    - JetBrains `~/.jetbrains/acp.json` 或 Zed `~/.config/zed/settings.json` 中将命令指向 `~/.local/bin/agy-acp-proxy`，参数设为 `["~/.local/bin/agy", "acp"]`（或通过 IDE 插件的 ACP 向导自动配置）。
 4. **配置文件与日志**：
-   - 配置：`~/.antigravity-proxy/config.json`（将 `proxy.port` 设为 `0` 即自动退回直连；修改后中继自动热重载）
+   - 配置：`~/.antigravity-proxy/config.json`（将 `proxy.port` 设为 `0` 即自动退回直连；修改后中继自动热重载；如需自定义固定本地端口，可设置 `AGP_RELAY_PORT` 或在 `config.json` 中添加 `"macos": { "relay_port": 17890 }`）
    - 日志：`~/.antigravity-proxy/logs/proxy-YYYYMMDD.log`
+5. **`launchd` 常驻服务管理**（安装时默认自动注册，传 `--no-launchd` 可跳过）：
+   ```bash
+   # 查看常驻服务状态与健康检查
+   launchctl print gui/$(id -u)/io.github.antigravity-proxy.relay | head -n 25
+   curl -s --noproxy '*' http://127.0.0.1:17890/_agp/health
+
+   # 手动重启中继
+   launchctl kickstart -k gui/$(id -u)/io.github.antigravity-proxy.relay
+
+   # 卸载（默认保留 config.json 与日志，加 --purge 全部删除）
+   ~/.antigravity-proxy/scripts/uninstall-macos.sh
+   ```
 
 ---
 

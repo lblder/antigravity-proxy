@@ -40,6 +40,8 @@ function loadConfigCore() {
 const ConfigCore = loadConfigCore();
 
 const DEFAULT_HOME_DIR = path.join(os.homedir(), ".antigravity-proxy");
+const DEFAULT_RELAY_PORT = 17890;
+const LAUNCHD_LABEL = "io.github.antigravity-proxy.relay";
 const MAX_LOG_FILE_BYTES = 10 * 1024 * 1024; // 10MB，与 src/core/Logger.hpp 保持一致
 const LEVEL_WEIGHT = Object.freeze({ debug: 0, info: 1, warn: 2, error: 3 });
 const LEVEL_ZH = Object.freeze({ debug: "调试", info: "信息", warn: "警告", error: "错误" });
@@ -446,13 +448,13 @@ class SocketReader {
 }
 
 /**
- * 建立 TCP 连接（带超时）。
+ * 建立单次 TCP 连接（带超时）。
  * @param {string} host
  * @param {number} port
  * @param {number} timeoutMs
  * @returns {Promise<net.Socket>}
  */
-function connectTcp(host, port, timeoutMs) {
+function connectTcpOnce(host, port, timeoutMs) {
   return new Promise((resolve, reject) => {
     const sock = net.createConnection({ host, port });
     const timer = setTimeout(() => {
@@ -469,6 +471,27 @@ function connectTcp(host, port, timeoutMs) {
       reject(err);
     });
   });
+}
+
+/**
+ * 建立 TCP 连接：针对 macOS 休眠唤醒瞬间回环地址偶发 EADDRNOTAVAIL / ECONNRESET 做一次短间隔自动重试。
+ * @param {string} host
+ * @param {number} port
+ * @param {number} timeoutMs
+ * @returns {Promise<net.Socket>}
+ */
+async function connectTcp(host, port, timeoutMs) {
+  try {
+    return await connectTcpOnce(host, port, timeoutMs);
+  } catch (err) {
+    const code = /** @type {NodeJS.ErrnoException} */ (err)?.code;
+    const isLoopback = host === "127.0.0.1" || host === "::1" || host === "localhost";
+    if (isLoopback && (code === "EADDRNOTAVAIL" || code === "ECONNRESET")) {
+      await new Promise((r) => setTimeout(r, 200));
+      return connectTcpOnce(host, port, timeoutMs);
+    }
+    throw err;
+  }
 }
 
 /**
@@ -626,13 +649,68 @@ function parseConnectAuthority(authority) {
 }
 
 /**
- * 创建本地 macOS 中继服务器（支持热重载 config.json）。
+ * 读取配置中的期望固定本地端口（优先顺序：显式参数 > 环境变量 AGP_RELAY_PORT > config.json macos.relay_port > 默认 17890）。
+ * @param {number} explicitPort
+ * @param {string} configPath
+ * @returns {number}
+ */
+function resolveFixedRelayPort(explicitPort, configPath) {
+  if (Number.isInteger(explicitPort) && explicitPort > 0 && explicitPort <= 65535) return explicitPort;
+  const envPort = Number(process.env.AGP_RELAY_PORT || 0);
+  if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) return envPort;
+  if (configPath && fs.existsSync(configPath)) {
+    try {
+      const text = fs.readFileSync(configPath, "utf8");
+      const raw = ConfigCore ? ConfigCore.parseJsonc(text) : parseJsoncFallback(text);
+      const cfgPort = Number(raw?.macos?.relay_port || 0);
+      if (Number.isInteger(cfgPort) && cfgPort > 0 && cfgPort <= 65535) return cfgPort;
+    } catch { /* 忽略解析失败，使用默认固定端口 */ }
+  }
+  return DEFAULT_RELAY_PORT;
+}
+
+/**
+ * 监听端口辅助：若固定端口被其他无关进程占用且允许回退，则自动降级为系统分配端口（0）。
+ * @param {http.Server} server
+ * @param {string} host
+ * @param {number} port
+ * @param {boolean} fallbackOnBusy
+ * @param {FileLogger} logger
+ * @returns {Promise<number>}
+ */
+function listenWithFallback(server, host, port, fallbackOnBusy, logger) {
+  return new Promise((resolve, reject) => {
+    const onError = (/** @type {NodeJS.ErrnoException} */ err) => {
+      if (err && err.code === "EADDRINUSE" && port > 0 && fallbackOnBusy) {
+        logger.warn(`[macOS Relay] 固定端口 ${host}:${port} 已被占用，自动回退为随机可用端口`);
+        server.once("error", reject);
+        server.listen(0, host, () => {
+          server.removeListener("error", reject);
+          const addr = server.address();
+          resolve(typeof addr === "object" && addr ? addr.port : 0);
+        });
+        return;
+      }
+      reject(err);
+    };
+    server.once("error", onError);
+    server.listen(port, host, () => {
+      server.removeListener("error", onError);
+      const addr = server.address();
+      resolve(typeof addr === "object" && addr ? addr.port : port);
+    });
+  });
+}
+
+/**
+ * 创建本地 macOS 中继服务器（支持热重载 config.json 与固定端口占满回退）。
  * @param {{
  *   configPath?: string,
  *   config?: any,
  *   logsDir?: string,
  *   listenHost?: string,
  *   listenPort?: number,
+ *   fallbackOnBusy?: boolean,
  *   stateFile?: string,
  * }} [opts]
  */
@@ -640,6 +718,7 @@ function createRelayServer(opts = {}) {
   const configPath = opts.configPath || "";
   const listenHost = opts.listenHost || "127.0.0.1";
   const listenPort = opts.listenPort ?? 0;
+  const fallbackOnBusy = opts.fallbackOnBusy !== false;
   const stateFile = opts.stateFile || "";
   const logsDir = opts.logsDir !== undefined
     ? opts.logsDir
@@ -803,18 +882,11 @@ function createRelayServer(opts = {}) {
     logger,
     reloadConfig: () => reloadConfigIfChanged(true),
     getConfig: () => currentConfig,
-    start() {
-      return new Promise((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(listenPort, listenHost, () => {
-          server.removeListener("error", reject);
-          const addr = server.address();
-          const port = typeof addr === "object" && addr ? addr.port : listenPort;
-          writeState(port);
-          logger.info(`[macOS Relay] 已启动监听 http://${listenHost}:${port}，上游=${currentConfig.proxy.type}://${currentConfig.proxy.host}:${currentConfig.proxy.port}`);
-          resolve({ host: listenHost, port });
-        });
-      });
+    async start() {
+      const port = await listenWithFallback(server, listenHost, listenPort, fallbackOnBusy, logger);
+      writeState(port);
+      logger.info(`[macOS Relay] 已启动监听 http://${listenHost}:${port}，上游=${currentConfig.proxy.type}://${currentConfig.proxy.host}:${currentConfig.proxy.port}`);
+      return { host: listenHost, port };
     },
     stop() {
       return new Promise((resolve) => {
@@ -845,9 +917,39 @@ function checkRelayHealth(host, port, timeoutMs = 800) {
   });
 }
 
+/** 比较 health 返回的 configPath 是否与当前配置一致。 */
+function isSameConfigPath(health, configPath) {
+  if (!health) return false;
+  if (!health.configPath || !configPath) return true;
+  return path.resolve(health.configPath) === path.resolve(configPath);
+}
+
+/** 尝试通过 launchctl 唤醒已注册的 macOS LaunchAgent（不抛出异常）。 */
+function tryKickstartLaunchAgent() {
+  if (process.platform !== "darwin") return false;
+  const plist = path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
+  if (!fs.existsSync(plist)) return false;
+  try {
+    const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+    const child = spawn("launchctl", ["kickstart", `gui/${uid}/${LAUNCHD_LABEL}`], {
+      stdio: "ignore",
+      detached: false,
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 确保后台常驻中继已就绪，返回 http://127.0.0.1:<port>（当 proxy.port==0 时返回 ""）。
- * @param {{ configPath: string, stateFile: string, listenPort?: number }} opts
+ * 优先顺序：
+ *   1. 检查 stateFile 指向的已有健康实例；
+ *   2. 直接探测固定端口（例如 launchd 托管的 17890），即使 relay.json 暂缺也能复用；
+ *   3. 若已安装默认目录 LaunchAgent，尝试 launchctl kickstart 唤醒；
+ *   4. 兜底后台拉起独立守护进程（绑定固定端口，占满自动回退）。
+ * @param {{ configPath: string, stateFile: string, port?: number, listenPort?: number }} opts
  */
 async function ensureRelayRunning(opts) {
   const cfg = loadNormalizedConfig(opts.configPath);
@@ -855,23 +957,47 @@ async function ensureRelayRunning(opts) {
     return "";
   }
 
+  const preferredPort = resolveFixedRelayPort(opts.listenPort ?? opts.port ?? 0, opts.configPath);
+
   // 1. 检查现有 stateFile 是否指向存活且健康的实例
   try {
     const existing = JSON.parse(fs.readFileSync(opts.stateFile, "utf8"));
     if (existing && existing.port > 0) {
-      const health = await checkRelayHealth(existing.host || "127.0.0.1", existing.port, 500);
-      if (health && (!existing.configPath || path.resolve(existing.configPath) === path.resolve(opts.configPath))) {
-        return `http://${existing.host || "127.0.0.1"}:${existing.port}`;
+      const host = existing.host || "127.0.0.1";
+      const health = await checkRelayHealth(host, existing.port, 500);
+      if (isSameConfigPath(health, opts.configPath)) {
+        return `http://${host}:${existing.port}`;
       }
     }
   } catch { /* 状态文件不存在或已过期 */ }
 
-  // 2. 后台拉起独立守护进程（stdio 全忽略，绝不污染调用方 stdout）
+  // 2. 直接探测固定端口（例如 launchd 常驻服务在运行但 relay.json 尚未同步）
+  if (preferredPort > 0) {
+    const health = await checkRelayHealth("127.0.0.1", preferredPort, 500);
+    if (isSameConfigPath(health, opts.configPath)) {
+      return `http://127.0.0.1:${preferredPort}`;
+    }
+  }
+
+  // 3. 若使用默认 ~/.antigravity-proxy 配置且已安装 LaunchAgent，优先唤醒 launchd 托管实例
+  const defaultConfigPath = path.join(DEFAULT_HOME_DIR, "config.json");
+  if (path.resolve(opts.configPath) === path.resolve(defaultConfigPath) && tryKickstartLaunchAgent()) {
+    const launchdDeadline = Date.now() + 2000;
+    while (Date.now() < launchdDeadline) {
+      await new Promise((r) => setTimeout(r, 100));
+      const health = await checkRelayHealth("127.0.0.1", preferredPort, 400);
+      if (isSameConfigPath(health, opts.configPath)) {
+        return `http://127.0.0.1:${preferredPort}`;
+      }
+    }
+  }
+
+  // 4. 后台拉起独立守护进程（stdio 全忽略，绝不污染调用方 stdout）
   const child = spawn(process.execPath, [
     __filename,
     "--config", opts.configPath,
     "--state-file", opts.stateFile,
-    "--port", String(opts.listenPort ?? 0),
+    "--port", String(opts.listenPort ?? opts.port ?? preferredPort),
   ], {
     detached: true,
     stdio: "ignore",
@@ -879,15 +1005,16 @@ async function ensureRelayRunning(opts) {
   });
   child.unref();
 
-  // 3. 轮询等待就绪（最多 5 秒）
+  // 5. 轮询等待就绪（最多 5 秒）
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 80));
     try {
       const st = JSON.parse(fs.readFileSync(opts.stateFile, "utf8"));
       if (st && st.port > 0) {
-        const health = await checkRelayHealth(st.host || "127.0.0.1", st.port, 400);
-        if (health) return `http://${st.host || "127.0.0.1"}:${st.port}`;
+        const host = st.host || "127.0.0.1";
+        const health = await checkRelayHealth(host, st.port, 400);
+        if (isSameConfigPath(health, opts.configPath)) return `http://${host}:${st.port}`;
       }
     } catch { /* 继续等待 */ }
   }
@@ -897,6 +1024,7 @@ async function ensureRelayRunning(opts) {
 function parseCliArgs(argv) {
   const args = {
     ensure: false,
+    daemon: false,
     configPath: process.env.AGP_CONFIG_PATH || path.join(DEFAULT_HOME_DIR, "config.json"),
     stateFile: process.env.AGP_RELAY_STATE || path.join(DEFAULT_HOME_DIR, "relay.json"),
     port: Number(process.env.AGP_RELAY_PORT || 0) || 0,
@@ -904,6 +1032,7 @@ function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--ensure") args.ensure = true;
+    else if (a === "--daemon") args.daemon = true;
     else if (a === "--config" && argv[i + 1]) args.configPath = argv[++i];
     else if (a === "--state-file" && argv[i + 1]) args.stateFile = argv[++i];
     else if (a === "--port" && argv[i + 1]) args.port = Number(argv[++i]) || 0;
@@ -925,10 +1054,23 @@ async function main() {
     return;
   }
 
+  const listenPort = cli.daemon || cli.port > 0
+    ? resolveFixedRelayPort(cli.port, cli.configPath)
+    : 0;
+
+  // 若同一配置的中继已在目标固定端口健康运行，守护模式优雅退出（避免 launchd 重复拉起循环）
+  if (cli.daemon && listenPort > 0) {
+    const existing = await checkRelayHealth("127.0.0.1", listenPort, 500);
+    if (isSameConfigPath(existing, cli.configPath)) {
+      process.exit(0);
+    }
+  }
+
   const relay = createRelayServer({
     configPath: cli.configPath,
     stateFile: cli.stateFile,
-    listenPort: cli.port,
+    listenPort,
+    fallbackOnBusy: true,
   });
 
   process.on("SIGHUP", () => relay.reloadConfig());
@@ -953,6 +1095,7 @@ module.exports = {
   createRelayServer,
   ensureRelayRunning,
   checkRelayHealth,
+  resolveFixedRelayPort,
   loadNormalizedConfig,
   decideRoute,
   matchDomain,
@@ -963,4 +1106,6 @@ module.exports = {
   dialViaHttpConnect,
   parseConnectAuthority,
   DEFAULT_HOME_DIR,
+  DEFAULT_RELAY_PORT,
+  LAUNCHD_LABEL,
 };
